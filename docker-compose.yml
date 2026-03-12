@@ -1,0 +1,58 @@
+services:
+  php-app:
+    build:
+      context: ./
+      dockerfile: Dockerfile
+    ports:
+      - "90:80"
+    volumes:
+      # - /Users/greyes/Documents/nexo:/var/www/html  #(MacOS)
+      - .:/var/www/html  #(Linux ed)
+      # - /home/greyes-laptop/Documentos/nexo:/var/www/html    # (Linux)
+      # - /c/Users/greyes-laptop/Desktop/Workspace/nexo/nexo:/var/www/html
+    environment:
+      PHP_TIMEZONE: America/Guatemala  # Configura aquí las variables de entorno específicas para PHP
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - database
+      - phpmyadmin
+    networks:
+      - app-network
+
+  database:
+    image: mariadb:latest
+    restart: always
+    ports:
+      - "3310:3307"
+    environment:
+      MYSQL_ROOT_PASSWORD: 1566aass
+      MYSQL_DATABASE: nexo
+      MYSQL_USER: nexo
+      MYSQL_PASSWORD: nexo
+    networks:
+      - app-network
+
+  phpmyadmin:
+    image: phpmyadmin/phpmyadmin:latest
+    restart: always
+    ports:
+      - "8087:80"
+    environment:
+      PMA_HOST: database
+      MYSQL_ROOT_PASSWORD: 1566aass
+      UPLOAD_LIMIT: 64M
+    networks:
+      - app-network
+
+  mailhog:
+    image: mailhog/mailhog
+    ports:
+      - "1027:1025"
+      - "8027:8025"
+    networks:
+      - app-network
+
+networks:
+  app-network:
+    driver: bridge

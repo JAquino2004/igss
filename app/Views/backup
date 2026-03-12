@@ -1,0 +1,809 @@
+created_at
+updated_at
+deleted_at
+created_by_user_id
+updated_by_user_id
+deleted_by_user_id
+
+
+ALTER TABLE `modulos`
+ADD COLUMN `created_at` DATETIME NULL AFTER `nombre_modulo`,
+ADD COLUMN `updated_at` DATETIME NULL AFTER `created_at`,
+ADD COLUMN `deleted_at` DATETIME NULL AFTER `updated_at`,
+ADD COLUMN `created_by_user_id` INT(11) UNSIGNED NULL AFTER `deleted_at`,
+ADD COLUMN `updated_by_user_id` INT(11) UNSIGNED NULL AFTER `created_by_user_id`,
+ADD COLUMN `deleted_by_user_id` INT(11) UNSIGNED NULL AFTER `updated_by_user_id`;
+
+
+
+
+
+
+Te gustaría que te ayude a adaptar el controlador para añadir la lógica de validación de roles antes de ejecutar la eliminación? Así blindamos la ruta.
+
+
+
+si me gustaria 
+
+<?php
+
+namespace App\Traits;
+
+use CodeIgniter\Database\ConnectionInterface;
+
+/**
+ * Trait para la gestión y validación de permisos basados en roles.
+
+trait PermisosTrait
+{
+ 
+     * @var ConnectionInterface $db Instancia de la conexión a la base de datos.
+     */
+    protected $db;
+
+    /**
+     * Constructor del Trait. Asigna la conexión a la BD.
+     * En un controlador de CI4, puedes llamar a esta función en el constructor: $this->db = \Config\Database::connect();
+     */
+    public function setDbConnection(ConnectionInterface $db)
+    {
+        $this->db = $db;
+    }
+
+    /**
+     * Verifica si el usuario actual tiene el permiso requerido para un módulo específico.
+     *
+     * @param int $userId El ID del usuario actual.
+     * @param string $moduloNombre El nombre del módulo (ej: 'modulos').
+     * @param string $accion El nombre de la acción requerida (ej: 'eliminar').
+     * @return bool Retorna TRUE si tiene el permiso, FALSE en caso contrario.
+     */
+    protected function tienePermiso(int $userId, string $moduloNombre, string $accion): bool
+    {
+        if (!$this->db) {
+            log_message('error', 'PermisosTrait: La conexión a la BD no ha sido establecida.');
+            return false; // Bloquear si la BD no está conectada
+        }
+
+        // 1. Obtener el ID del rol del usuario
+        // Asumiendo que existe una tabla 'usuarios_roles' (como se ve en el ER)
+        $rolQuery = $this->db->table('usuarios_roles')
+                             ->select('id_rol')
+                             ->where('id_usuario', $userId)
+                             ->get();
+        
+        $rolIds = $rolQuery->getResultArray();
+
+        if (empty($rolIds)) {
+            // El usuario no tiene roles asignados, por lo tanto, no tiene permisos.
+            return false;
+        }
+
+        // 2. Buscar el ID del permiso y del módulo
+        $permisoModuloQuery = $this->db->table('modulos')
+                                      ->select('m.id_modulo, p.id_permiso')
+                                      ->join('permisos p', 'p.modulos_id_modulo = m.id_modulo AND p.nombre_permiso = :accion:', 'inner')
+                                      ->where('m.nombre_modulo', $moduloNombre)
+                                      ->bind('accion', $accion)
+                                      ->get();
+        
+        $permisoModulo = $permisoModuloQuery->getRow();
+
+        if (empty($permisoModulo)) {
+            log_message('warning', "Permiso o Módulo no encontrado: Módulo: {$moduloNombre}, Acción: {$accion}");
+            // Si el permiso o módulo no existe en la BD, se niega el acceso por seguridad.
+            return false;
+        }
+
+        $idModulo = $permisoModulo->id_modulo;
+        $idPermiso = $permisoModulo->id_permiso;
+        
+        // 3. Verificar si algún rol del usuario tiene el permiso_rol asociado
+        $rolIdsArray = array_column($rolIds, 'id_rol');
+
+        $verificacionQuery = $this->db->table('permisos_roles')
+                                      ->where('id_modulo', $idModulo)
+                                      ->where('id_permiso', $idPermiso)
+                                      ->whereIn('id_rol', $rolIdsArray)
+                                      ->countAllResults();
+
+        // Si el conteo es mayor a 0, significa que al menos uno de los roles
+        // del usuario tiene asignado el permiso para la acción/módulo.
+        return $verificacionQuery > 0;
+    }
+}
+
+
+
+
+
+
+// Mapeo de permisos por módulo (CRUD)
+const PERMISSIONS_MAP = {
+    'C': 'crear',
+    'R': 'leer',
+    'U': 'actualizar',
+    'D': 'eliminar',
+};
+
+// Endpoints del API
+const API_ENDPOINT_MODULOS = '/permisos/obtener_datos_modulos';
+const API_ENDPOINT_PERMISOS = '/permisos/obtener_permisos_rol'; // Por implementar
+const API_ENDPOINT_GUARDAR = '/permisos/guardar_configuracion'; 
+
+let MODULES = []; 
+// Estructura de permisos activos: {'id_modulo': { 'crear': true, 'leer': true, ...}}
+let CURRENT_PERMISSIONS = {}; 
+
+/**
+ * Obtiene la URL base.
+ */
+function getBaseUrl() {
+    const metaTag = document.querySelector('meta[name="base-url"]');
+    return metaTag ? metaTag.content.replace(/\/$/, '') : ''; 
+}
+
+/**
+ * Muestra un mensaje en la caja de notificaciones (usando clases de Bootstrap).
+ */
+function showMessage(msg, type, data = '') {
+    messageBox.textContent = msg;
+    messageBox.classList.remove('d-none', 'alert-success', 'alert-danger', 'alert-info');
+    
+    messageBox.className = 'mt-4 p-3 rounded font-weight-bold';
+    if (type === 'success') {
+        messageBox.classList.add('alert', 'alert-success');
+    } else if (type === 'error') {
+        messageBox.classList.add('alert', 'alert-danger');
+    } else if (type === 'info') {
+        messageBox.classList.add('alert', 'alert-info');
+    }
+    
+    messageBox.style.whiteSpace = 'pre-wrap';
+    messageBox.style.maxHeight = '300px';
+    messageBox.style.overflowY = 'auto';
+
+    if (data) {
+        messageBox.textContent += '\n\nDatos Adicionales:\n' + data;
+    }
+    
+    // Ocultar después de 7 segundos
+    setTimeout(() => {
+        if (!data || data.trim() === '') {
+            messageBox.classList.add('d-none');
+        }
+    }, 7000);
+}
+
+
+/**
+ * Carga todos los módulos disponibles desde el API.
+ */
+async function loadAllModules() {
+    const baseUrl = getBaseUrl();
+    const fullUrl = baseUrl + API_ENDPOINT_MODULOS;
+
+    try {
+        const response = await fetch(fullUrl, {
+            method: 'GET',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' }
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+        }
+
+        const data = await response.json();
+
+        if (data && data.data && Array.isArray(data.data)) {
+            MODULES = data.data.map(m => ({
+                id: parseInt(m.id_modulo),      
+                name: m.nombre_modulo 
+            }));
+            console.log(`Módulos cargados exitosamente: ${MODULES.length}`);
+        } else {
+            MODULES = [];
+            if(data.message) {
+                showMessage(`Advertencia: ${data.message}`, 'error');
+            }
+        }
+
+        // Si hay un rol seleccionado, intenta cargar sus permisos (actualmente simulado)
+        if (rolSelector.value) {
+            loadPermissions(rolSelector.value); 
+        } else {
+            renderPermissionsTable();
+        }
+
+    } catch (error) {
+        console.error('Error al cargar la lista de módulos:', error);
+        showMessage('Error grave: No se pudo cargar la lista de módulos.', 'error');
+        MODULES = []; 
+        renderPermissionsTable();
+    } 
+}
+
+/**
+ * Función para actualizar el estado de los permisos en la estructura de datos JS.
+ */
+function togglePermission(moduleId, actionKey) {
+    const action = PERMISSIONS_MAP[actionKey]; // 'C' -> 'crear'
+    moduleId = parseInt(moduleId);
+    
+    // Inicializar el objeto del módulo si no existe
+    if (!CURRENT_PERMISSIONS[moduleId]) {
+        CURRENT_PERMISSIONS[moduleId] = {};
+    }
+
+    // Buscamos el checkbox en el DOM usando la clave de acción (C, R, U, D)
+    const checkbox = document.getElementById(`perm-${moduleId}-${actionKey}`);
+    
+    if (checkbox.checked) {
+        // Establecer permiso
+        CURRENT_PERMISSIONS[moduleId][action] = true;
+    } else {
+        // Eliminar permiso
+        delete CURRENT_PERMISSIONS[moduleId][action];
+    }
+
+    // Limpieza: Si no quedan permisos para el módulo, eliminamos la clave.
+    if (Object.keys(CURRENT_PERMISSIONS[moduleId]).length === 0) {
+        delete CURRENT_PERMISSIONS[moduleId];
+    }
+}
+
+/**
+ * Renderiza la tabla de permisos usando la lista de MÓDULOS y los permisos activos.
+ */
+function renderPermissionsTable() {
+    if (MODULES.length === 0) {
+        permissionsBody.innerHTML = `<tr><td colspan="5" class="text-center py-4 text-muted">No hay módulos registrados.</td></tr>`;
+        return;
+    }
+    
+    const rolSeleccionado = rolSelector.value;
+    saveButton.disabled = !rolSeleccionado;
+    saveButton.textContent = rolSeleccionado ? 'Guardar Configuración de Permisos' : 'Seleccione un Rol';
+
+    permissionsBody.innerHTML = MODULES.map(module => `
+        <tr>
+            <td class="text-start fw-bold align-middle">
+                ${module.name}
+            </td>
+            ${['C', 'R', 'U', 'D'].map(actionKey => {
+                const action = PERMISSIONS_MAP[actionKey]; // ej: 'crear'
+                // Verificar si el permiso está activo en el objeto CURRENT_PERMISSIONS
+                const isChecked = CURRENT_PERMISSIONS[module.id] && CURRENT_PERMISSIONS[module.id][action] === true;
+                
+                return `
+                    <td class="text-center align-middle">
+                        <div class="form-check form-check-inline d-flex justify-content-center">
+                            <input class="form-check-input permission-checkbox" 
+                                type="checkbox" 
+                                id="perm-${module.id}-${actionKey}" 
+                                data-module-id="${module.id}"
+                                data-action-key="${actionKey}"
+                                ${isChecked ? 'checked' : ''}
+                                onclick="togglePermission(${module.id}, '${actionKey}')">
+                        </div>
+                    </td>
+                `;
+            }).join('')}
+        </tr>
+    `).join('');
+}
+
+
+/**
+ * Recolecta y guarda la configuración de permisos para el rol seleccionado.
+ */
+async function guardarPermisos() {
+    const rolId = rolSelector.value;
+    const rolName = rolSelector.options[rolSelector.selectedIndex].text;
+    
+    if (!rolId) {
+        showMessage('Debe seleccionar un Rol antes de guardar los permisos.', 'error');
+        return;
+    }
+    
+    // 1. Recolección de datos
+    // Transformar CURRENT_PERMISSIONS en el formato que el controlador espera:
+    // [ {id_modulo: 1, acciones: ['crear', 'leer']}, {id_modulo: 4, acciones: ['leer']} ]
+    const permisosParaGuardar = [];
+    
+    for (const moduleId in CURRENT_PERMISSIONS) {
+        const acciones = Object.keys(CURRENT_PERMISSIONS[moduleId]);
+        if (acciones.length > 0) {
+            permisosParaGuardar.push({
+                id_modulo: parseInt(moduleId),
+                acciones: acciones
+            });
+        }
+    }
+
+    const payload = {
+        id_rol: parseInt(rolId),
+        configuracion: permisosParaGuardar
+    };
+    
+    const baseUrl = getBaseUrl();
+    const fullUrl = baseUrl + API_ENDPOINT_GUARDAR;
+    
+    // Deshabilitar botón
+    saveButton.disabled = true;
+    saveButton.textContent = 'Guardando...';
+    saveButton.classList.add('disabled');
+    
+    try {
+        const response = await fetch(fullUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: JSON.stringify(payload)
+        });
+
+        const result = await response.json();
+
+        if (response.ok && result.success) {
+            showMessage(`Permisos actualizados con éxito para el rol: ${rolName}.`, 'success', JSON.stringify(payload, null, 2));
+            // Opcional: recargar permisos desde el servidor después de guardar para confirmar
+            // await loadPermissions(rolId);
+        } else {
+            // Manejo de errores devueltos por el controlador
+            const errorMsg = result.message || `Error desconocido al guardar permisos. Estado: ${response.status}`;
+            showMessage(`Error al guardar: ${errorMsg}`, 'error', JSON.stringify(payload, null, 2));
+        }
+
+    } catch (error) {
+        console.error('Error al realizar la petición de guardado:', error);
+        showMessage('Error crítico de conexión al servidor.', 'error', JSON.stringify(payload, null, 2));
+    } finally {
+        // Habilitar botón al finalizar
+        saveButton.disabled = false;
+        saveButton.textContent = 'Guardar Configuración de Permisos';
+        saveButton.classList.remove('disabled');
+    }
+}
+
+
+// --- Lógica de Carga de Permisos (Simulación Temporal) ---
+// ******************************************************************
+// NOTA: ESTA FUNCIÓN DEBE SER REEMPLAZADA CON UNA LLAMADA REAL AL API 
+// ******************************************************************
+function loadPermissions(rolId) {
+    console.log(`Cargando permisos reales para Rol ID: ${rolId}`);
+
+    // SIMULACIÓN: Aquí iría la llamada fetch(API_ENDPOINT_PERMISOS + rolId)
+    // y se actualizaría CURRENT_PERMISSIONS con los datos devueltos.
+    
+    if (rolId === '1') {
+        CURRENT_PERMISSIONS = {
+            1: { crear: true, leer: true, actualizar: true, eliminar: true },
+            4: { leer: true }
+        };
+    } else if (rolId === '3') {
+        CURRENT_PERMISSIONS = {
+            1: { leer: true, actualizar: true }, 
+            2: { leer: true },
+            4: { crear: true, leer: true, actualizar: true, eliminar: true },
+            5: { leer: true }
+        };
+    } else {
+        CURRENT_PERMISSIONS = {};
+    }
+    renderPermissionsTable();
+    showMessage(`Permisos cargados (Simulación) para Rol ID: ${rolId}.`, 'info');
+}
+
+
+// Inicialización
+document.addEventListener('DOMContentLoaded', () => {
+    loadAllModules();
+
+    if (rolSelector) {
+        rolSelector.addEventListener('change', (e) => {
+            const rolId = e.target.value;
+            messageBox.classList.add('d-none');
+            if (rolId) {
+                loadPermissions(rolId); // Carga permisos al cambiar de rol
+            } else {
+                CURRENT_PERMISSIONS = {};
+                renderPermissionsTable();
+                saveButton.disabled = true;
+            }
+        });
+    }
+    
+    if(saveButton) {
+        saveButton.addEventListener('click', guardarPermisos);
+        saveButton.disabled = true; // Inicia deshabilitado hasta que se seleccione un rol
+    }
+});
+
+
+
+
+ALTER TABLE permisos_roles
+ADD COLUMN crear TINYINT(1) NOT NULL DEFAULT 0,
+ADD COLUMN leer TINYINT(1) NOT NULL DEFAULT 0,
+ADD COLUMN actualizar TINYINT(1) NOT NULL DEFAULT 0,
+ADD COLUMN eliminar TINYINT(1) NOT NULL DEFAULT 0;
+
+
+
+
+este codigo js funciona cargando los permisos en la cabecera de la tabla, los modulos en la primera columan y el rol en el select, 
+asi como los checkbox para cada uno de los permisosParaGuardar
+
+// permisos-roles.js  (ó en el <script> de la vista)
+(() => {
+    // ---- Config -------------------------------------------------------
+    const API_PERMISSIONS_DATA = '/tablero/permisos_roles/obtener_datos_permisos';
+    const API_LOAD_PERMS = '/tablero/permisos/obtener_permisos_rol/'; // + rolId
+    const API_SAVE = '/tablero/permisos/guardar';
+
+    // ---- Estado -------------------------------------------------------
+    let MODULES = [];                 // [{id_modulo, nombre_modulo, ...}, ...]
+    let PERMISSIONS = [];             // [{id_permiso, nombre_permiso, ...}, ...]
+    let CURRENT_PERMISSIONS = {};     // { "<moduleId>": ['C','R', ...], ... } (action keys 'C','R','U','D' or custom)
+
+    // Map si necesitas traducir columnas a letras (opcional)
+    // Si en tu DB el permiso tiene nombre 'Crear' o 'crear', lo usamos tal cual como identificador.
+    // Usaremos id_permiso (numérico) para checkbox data-permission-id y nombre_permiso para encabezado.
+
+    // ---- Helpers -----------------------------------------------------
+    function getBaseUrl() {
+        const meta = document.querySelector('meta[name="base-url"]');
+        return meta ? meta.content.replace(/\/$/, '') : '';
+    }
+
+    function getCsrfHeaders() {
+        const nameMeta = document.querySelector('meta[name="csrf-token-name"]');
+        const hashMeta = document.querySelector('meta[name="csrf-token-hash"]');
+        if (nameMeta && hashMeta) {
+            const o = {};
+            o[nameMeta.content] = hashMeta.content;
+            return o;
+        }
+        return {};
+    }
+
+    function showMessage(msg, type = 'success') {
+        const box = document.getElementById('message-box');
+        if (!box) return;
+        box.className = ''; // reset
+        box.classList.add('mt-4', 'p-3', 'rounded', 'font-weight-bold', 'alert');
+        if (type === 'success') box.classList.add('alert-success');
+        else if (type === 'error') box.classList.add('alert-danger');
+        else if (type === 'warning') box.classList.add('alert-warning');
+        box.innerHTML = msg;
+        box.classList.remove('d-none');
+        // opcional: hide after 4s
+        setTimeout(() => box.classList.add('d-none'), 4000);
+    }
+
+    // ---- Render ------------------------------------------------------
+    function buildTableHeader() {
+        const thead = document.createElement('thead');
+        const tr = document.createElement('tr');
+
+        const thModule = document.createElement('th');
+        thModule.className = 'px-3 py-3 text-start text-muted text-uppercase fw-medium';
+        thModule.textContent = 'Módulo / Acción';
+        tr.appendChild(thModule);
+
+        // por cada permiso dinámico, crear th
+        PERMISSIONS.forEach(p => {
+            const th = document.createElement('th');
+            th.className = 'text-center text-muted fw-medium';
+            th.textContent = p.nombre_permiso;
+            tr.appendChild(th);
+        });
+
+        thead.appendChild(tr);
+        return thead;
+    }
+
+    function buildTableBody() {
+        // tbody id en tu vista: permissions-body
+        const tbody = document.getElementById('permissions-body');
+        if (!tbody) return;
+        tbody.innerHTML = '';
+
+        if (!MODULES.length) {
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = PERMISSIONS.length + 1 || 1;
+            td.className = 'text-center py-5 text-muted';
+            td.textContent = 'No hay módulos registrados.';
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            return;
+        }
+
+        MODULES.forEach(mod => {
+            const tr = document.createElement('tr');
+
+            // columna módulo
+            const tdModule = document.createElement('td');
+            tdModule.className = 'px-3 py-2 text-start fw-bold align-middle';
+            tdModule.textContent = mod.nombre_modulo;
+            tr.appendChild(tdModule);
+
+            // columnas permisos
+            PERMISSIONS.forEach(p => {
+                const td = document.createElement('td');
+                td.className = 'text-center align-middle px-3 py-2';
+
+                const wrapper = document.createElement('div');
+                wrapper.className = 'form-check form-check-inline d-flex justify-content-center';
+
+                const input = document.createElement('input');
+                input.type = 'checkbox';
+                input.className = 'form-check-input permission-checkbox';
+                // identificadores: usa module id y permiso id
+                input.dataset.moduleId = String(mod.id_modulo);
+                input.dataset.permissionId = String(p.id_permiso);
+
+                // marcado si CURRENT_PERMISSIONS tiene la acción:
+                const assignedForModule = CURRENT_PERMISSIONS[String(mod.id_modulo)] || [];
+                // aquí la forma de asignación depende de cómo representes acciones en CURRENT_PERMISSIONS.
+                // Si tu PermisoRolModel devuelve flags (crear=1, leer=1...), el modelo de carga debe convertirlos
+                // a un array de permission id's. Aquí vamos a comprobar por permiso id:
+                const has = assignedForModule.includes(String(p.id_permiso));
+                if (has) input.checked = true;
+
+                wrapper.appendChild(input);
+                td.appendChild(wrapper);
+                tr.appendChild(td);
+            });
+
+            tbody.appendChild(tr);
+        });
+
+        // attach listeners
+        document.querySelectorAll('.permission-checkbox').forEach(cb => {
+            cb.removeEventListener('change', onCheckboxChange);
+            cb.addEventListener('change', onCheckboxChange);
+        });
+    }
+
+    // ---- Eventos ----------------------------------------------------
+    function onCheckboxChange(e) {
+        const cb = e.target;
+        const moduleId = cb.dataset.moduleId;
+        const permId = cb.dataset.permissionId;
+
+        if (!moduleId || !permId) return;
+
+        if (!CURRENT_PERMISSIONS[moduleId]) CURRENT_PERMISSIONS[moduleId] = [];
+
+        if (cb.checked) {
+            if (!CURRENT_PERMISSIONS[moduleId].includes(permId)) {
+                CURRENT_PERMISSIONS[moduleId].push(permId);
+            }
+        } else {
+            const idx = CURRENT_PERMISSIONS[moduleId].indexOf(permId);
+            if (idx !== -1) CURRENT_PERMISSIONS[moduleId].splice(idx, 1);
+            if (CURRENT_PERMISSIONS[moduleId].length === 0) delete CURRENT_PERMISSIONS[moduleId];
+        }
+    }
+
+    // ---- Carga inicial de módulos + permisos (estructura) ----------
+    async function loadStructure() {
+        const base = getBaseUrl();
+        const url = base + API_PERMISSIONS_DATA;
+
+        try {
+            const resp = await fetch(url, { method: 'GET', credentials: 'same-origin' });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            const json = await resp.json();
+
+            if (json.status !== 200) {
+                showMessage(json.message || 'Error al obtener estructura de permisos', 'error');
+                PERMISSIONS = [];
+                MODULES = [];
+                renderFullTable();
+                return;
+            }
+
+            // tu controller devuelve: data => { modulos: [...], permisos: [...] }
+            MODULES = Array.isArray(json.data.modulos) ? json.data.modulos : [];
+            PERMISSIONS = Array.isArray(json.data.permisos) ? json.data.permisos : [];
+
+            // CURRENT_PERMISSIONS inicial vacío hasta seleccionar rol
+            CURRENT_PERMISSIONS = {};
+
+            renderFullTable();
+
+        } catch (err) {
+            console.error('Error loadStructure:', err);
+            showMessage('No se pudo cargar estructura de permisos.', 'error');
+            MODULES = [];
+            PERMISSIONS = [];
+            renderFullTable();
+        }
+    }
+
+    // ---- Cargar permisos asignados a un rol -------------------------
+    async function loadPermissionsForRole(rolId) {
+        if (!rolId) {
+            CURRENT_PERMISSIONS = {};
+            renderFullTable();
+            return;
+        }
+
+        const base = getBaseUrl();
+        const url = base + API_LOAD_PERMS + encodeURIComponent(rolId);
+
+        try {
+            const resp = await fetch(url, { method: 'GET', credentials: 'same-origin' });
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            const json = await resp.json();
+
+            if (json.status !== 200) {
+                showMessage(json.message || 'No se encontraron permisos para este rol.', 'warning');
+                CURRENT_PERMISSIONS = {};
+                renderFullTable();
+                return;
+            }
+
+            // json.data viene de PermisoModel->obtenerPermisosDetalladosPorRol($rolId)
+            // Necesitamos transformar esa respuesta a la forma:
+            // CURRENT_PERMISSIONS = { "<id_modulo>": ["<id_permiso>", ...], ... }
+            const assigned = {};
+
+            // suponemos que cada elemento 'perm' tiene: modulos_id_modulo (o id_modulo),
+            // y campos por permiso (crear, leer, etc) o id_permiso dependiendo de cómo lo returns.
+            // A continuación hacemos un mapeo genérico: si el backend ya devuelve rows con id_permiso por fila,
+            // adaptamos.
+            if (Array.isArray(json.data)) {
+                json.data.forEach(row => {
+                    // Dos posibilidades comunes:
+                    // 1) Backend devuelve una fila por asignación: { modulos_id_modulo: 1, id_permiso: 5 }
+                    // 2) Backend devuelve una fila por módulo con flags: { modulos_id_modulo:1, crear:1, leer:0, ... }
+                    const moduleId = String(row.modulos_id_modulo || row.id_modulo || row.modulo_id);
+                    if (!moduleId) return;
+
+                    // caso 1: si viene id_permiso:
+                    if (row.id_permiso) {
+                        const pid = String(row.id_permiso);
+                        if (!assigned[moduleId]) assigned[moduleId] = [];
+                        if (!assigned[moduleId].includes(pid)) assigned[moduleId].push(pid);
+                        return;
+                    }
+
+                    // caso 2: si vienen flags por nombre_permiso (ej: crear=1)
+                    // vamos a comparar con PERMISSIONS array para detectar coincidencias.
+                    // si PERMISSIONS contienen nombre_permiso único, podemos mapear.
+                    PERMISSIONS.forEach(p => {
+                        // chequea si row tiene una propiedad con el nombre del permiso (minusculas/no espacio)
+                        // Intentos comunes:
+                        // a) row.crear / row.leer
+                        // b) row['Crear'] (no probable)
+                        const key = p.nombre_permiso.toLowerCase().replace(/\s+/g, '_'); // 'Crear' -> 'crear'
+                        if (row.hasOwnProperty(key) && (row[key] == 1 || row[key] === true)) {
+                            if (!assigned[moduleId]) assigned[moduleId] = [];
+                            if (!assigned[moduleId].includes(String(p.id_permiso))) {
+                                assigned[moduleId].push(String(p.id_permiso));
+                            }
+                        }
+                    });
+                });
+            }
+
+            CURRENT_PERMISSIONS = assigned;
+            renderFullTable();
+            showMessage('Permisos cargados para el rol.', 'success');
+
+        } catch (err) {
+            console.error('Error loadPermissionsForRole:', err);
+            showMessage('No se pudieron cargar permisos del rol.', 'error');
+            CURRENT_PERMISSIONS = {};
+            renderFullTable();
+        }
+    }
+
+    // ---- Guardar todos los permisos de una vez (opcional) ----------
+    async function guardarPermisos() {
+        const rolSelector = document.getElementById('rol-selector');
+        if (!rolSelector || !rolSelector.value) {
+            showMessage('Seleccione un rol antes de guardar.', 'warning');
+            return;
+        }
+
+        const rolId = rolSelector.value;
+
+        // Armamos payload: array de objetos { id_modulo, permisos: [id_permiso, ...] }
+        const payload = {
+            id_rol: rolId,
+            permisos: MODULES.map(m => {
+                const modId = String(m.id_modulo);
+                const assigned = CURRENT_PERMISSIONS[modId] || [];
+                // mapear a objeto esperado por backend: lo que tu controlador 'guardar' espera
+                // Según tu controlador, espera permisos como: permisos: [{id_modulo, crear, leer, actualizar, eliminar}, ...]
+                // Si tu backend espera flags por permiso, debes ajustar aquí. 
+                // Pero haremos un esquema genérico: enviamos la lista de id_permiso asignados.
+                return {
+                    id_modulo: modId,
+                    id_permisos_asignados: assigned // backend debe interpretar esta clave
+                };
+            })
+        };
+
+        // En caso que tu backend espere la estructura que ya tenías (crear,leer,actualizar,eliminar)
+        // tendrás que convertir assigned (ids) a flags; aquí no lo hago porque depende del diseño.
+        // Ajusta la conversión aquí si tu backend requiere flags.
+
+        const base = getBaseUrl();
+        const url = base + API_SAVE;
+        const headers = Object.assign({ 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' }, getCsrfHeaders());
+
+        try {
+            const resp = await fetch(url, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: headers,
+                body: JSON.stringify(payload)
+            });
+            const json = await resp.json();
+            if (resp.ok && json.status === 200) {
+                showMessage(json.message || 'Permisos guardados correctamente.', 'success');
+            } else {
+                console.error('guardarPermisos error', json);
+                showMessage(json.message || 'Error al guardar permisos.', 'error');
+            }
+        } catch (err) {
+            console.error('Error guardarPermisos:', err);
+            showMessage('Error al guardar permisos.', 'error');
+        }
+    }
+
+    // ---- Render completo (thead + tbody) ----------------------------
+    function renderFullTable() {
+        // reemplaza thead de la tabla permissions-table
+        const table = document.querySelector('.permissions-table');
+        if (!table) return;
+
+        // construir header
+        const newThead = buildTableHeader();
+        const oldThead = table.querySelector('thead');
+        if (oldThead) oldThead.replaceWith(newThead);
+        else table.insertBefore(newThead, table.firstChild);
+
+        // construir body
+        buildTableBody();
+    }
+
+    // ---- Init -------------------------------------------------------
+    document.addEventListener('DOMContentLoaded', () => {
+        const rolSelector = document.getElementById('rol-selector');
+        const saveButton = document.getElementById('save-button');
+
+        // 1) carga la estructura (modulos + permisos)
+        (async () => {
+            await loadStructure();
+        })();
+
+        // 2) cuando cambie el rol, cargar sus permisos
+        if (rolSelector) {
+            rolSelector.addEventListener('change', (e) => {
+                const rolId = e.target.value;
+                loadPermissionsForRole(rolId);
+            });
+        }
+
+        // 3) bind guardar
+        if (saveButton) {
+            saveButton.addEventListener('click', (e) => {
+                e.preventDefault();
+                guardarPermisos();
+            });
+        }
+    });
+
+    // Export global guard function para integrarlo con tu vista si llamas inline
+    window.guardarPermisos = guardarPermisos;
+})();
